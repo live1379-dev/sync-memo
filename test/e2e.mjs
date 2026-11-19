@@ -72,7 +72,7 @@ async function device(opts) {
   return { ctx, p };
 }
 const connect = p => p.evaluate(async () => { await DB.setMeta('gcfg', { clientId: 'cid', clientSecret: 'sec' }); await DB.setMeta('gauth', { refresh: 'r1', access: 'old', exp: 0 }); });
-const sync = p => p.evaluate(async () => { await Sync.run(); return Sync.state; });
+const sync = p => p.evaluate(async () => { await Sync.run(); const st = Sync.state; await new Promise(r => setTimeout(r, 120)); return st; } /* 화면 쪽 목록은 완료 직후 몇 ms 뒤 바뀐다 */);
 const save = p => p.evaluate(() => App._test.saveNow());
 const noteCount = p => p.evaluate(() => [...App._test.recs().values()].filter(r => r.kind === 'note' && !r.purged && !r.trashedAt).length);
 const driveNotes = () => [...drive.files.values()].filter(f => f.name.startsWith('note-')).map(f => ({ ...f, data: JSON.parse(f.content) }));
@@ -133,7 +133,7 @@ try {
   const live = await B.p.evaluate(() => ({ text: document.getElementById('editor').textContent, focus: document.activeElement === document.getElementById('editor') }));
   check('폰: 커서 둔 채로도 맥에서 고친 내용이 바로 반영 (커서 유지)', live.text.includes('맥추가') && live.focus, JSON.stringify(live));
 
-  // 4. 둘 다 오프라인에서 같은 메모 수정 → 충돌 사본
+  // 4. 둘 다 오프라인에서 같은 메모 수정 → 사본 없이 한 메모로 합침 (v1.4.16)
   await setNet(A.ctx, true); await setNet(B.ctx, true);
   await A.p.click('.card');
   await endOfEditor(A.p); await A.p.keyboard.type(' A수정'); await save(A.p);
@@ -142,11 +142,73 @@ try {
   check('오프라인이면 상태 = offline, 기기에는 저장', st.status === 'offline' && (await A.p.evaluate(async () => (await DB.all()).some(r => r._dirty && (r.html || '').includes('A수정')))));
   await setNet(A.ctx, false); await setNet(B.ctx, false);
   await sync(A.p); await sync(B.p); await A.p.click('#q'); await sync(A.p);
-  check('충돌: 양쪽 다 메모 2개(원본+충돌 사본)', (await noteCount(A.p)) === 2 && (await noteCount(B.p)) === 2, `${await noteCount(A.p)}/${await noteCount(B.p)}`);
+  check('병합: 양쪽 다 메모 1개 (충돌 사본 없음)', (await noteCount(A.p)) === 1 && (await noteCount(B.p)) === 1, `${await noteCount(A.p)}/${await noteCount(B.p)}`);
   dn = driveNotes();
-  const both = dn.map(d => d.data.html).join(' ');
-  check('충돌: A수정·B수정 둘 다 보존', both.includes('A수정') && both.includes('B수정'));
-  check('충돌 사본 표시', dn.some(d => d.data.html.includes('충돌 사본')));
+  check('병합: 드라이브 버전 1개에 A수정·B수정 둘 다', dn.length === 1 && dn[0].data.html.includes('A수정') && dn[0].data.html.includes('B수정'), dn.map(d => d.data.html).join(' | '));
+  check('병합: 충돌 사본 표시 없음', !dn.some(d => d.data.html.includes('충돌 사본') || d.data.conflictOf));
+
+  // 4-1. 서로 다른 줄을 고치면 줄 단위로 깔끔히 합침 (중복 없음)
+  await setNet(A.ctx, true); await setNet(B.ctx, true);
+  await A.p.click('.card');
+  await endOfEditor(A.p); await A.p.keyboard.press('Enter'); await A.p.keyboard.type('맥에서 새 줄'); await save(A.p);
+  await B.p.evaluate(() => { const e = document.getElementById('editor'); e.focus(); const r = document.createRange(); r.setStart(e.firstElementChild.firstChild, 0); r.collapse(true); getSelection().removeAllRanges(); getSelection().addRange(r); });
+  await B.p.keyboard.type('폰앞 '); await save(B.p);
+  await setNet(A.ctx, false); await setNet(B.ctx, false);
+  await sync(A.p); await sync(B.p); await A.p.click('#q'); await sync(A.p);
+  await B.p.waitForTimeout(6300); // 폰은 v1.4.1 규칙대로 마지막 타자 4초 뒤(2초마다 재시도) 다시 그린다
+  const tA = await A.p.textContent('#editor'), tB = await B.p.textContent('#editor');
+  const cnt = (t, w) => t.split(w).length - 1;
+  check('다른 줄 병합: 두 기기 화면이 같고 두 수정 다 한 번씩', tA === tB && cnt(tA, '맥에서 새 줄') === 1 && cnt(tA, '폰앞') === 1 && cnt(tA, '우유 사기') === 1, `${tA} / ${tB}`);
+  check('다른 줄 병합: 메모 1개', (await noteCount(A.p)) === 1 && driveNotes().length === 1);
+
+  // 4-2. 맥 편집칸에 커서가 있고 아직 다시 그리기 전(마지막 타자 4초 안)에 폰 수정이 들어와도, 이어 쓰면 덮지 않고 합침
+  await endOfEditor(A.p); await A.p.keyboard.type(' 맥타자');
+  await save(A.p); await sync(A.p); await sync(B.p);
+  await endOfEditor(B.p); await B.p.keyboard.type(' 폰추가2'); await save(B.p); await sync(B.p);
+  await sync(A.p);
+  await endOfEditor(A.p); await A.p.keyboard.type(' 맥추가2'); await save(A.p); await sync(A.p); await sync(B.p);
+  dn = driveNotes();
+  check('편집 중 수신: 다시 그리기 전에 이어 써도 폰추가2·맥추가2 둘 다 남음', dn.length === 1 && dn[0].data.html.includes('폰추가2') && dn[0].data.html.includes('맥추가2'), dn.map(d => d.data.html).join(' | '));
+  check('편집 중 수신: 맥 화면에도 폰추가2', (await A.p.textContent('#editor')).includes('폰추가2'));
+
+  // 4-3. 타이핑 저장 직전(0.35초 안)에 다른 기기 수정이 들어와도 합쳐짐
+  await endOfEditor(B.p); await B.p.keyboard.type(' 폰3'); await save(B.p); await sync(B.p);
+  await endOfEditor(A.p); await A.p.keyboard.type(' 맥3'); await sync(A.p); await save(A.p); await sync(A.p); await sync(B.p);
+  dn = driveNotes();
+  check('저장 직전 수신: 폰3·맥3 둘 다 남음', dn.length === 1 && dn[0].data.html.includes('폰3') && dn[0].data.html.includes('맥3'), dn.map(d => d.data.html).join(' | '));
+  check('저장 직전 수신: 폰 화면에도 맥3', (await B.p.evaluate(() => [...App._test.recs().values()].find(r => r.kind === 'note' && !r.trashedAt)?.html || '')).includes('맥3'));
+
+  // 4-4. 받은 글이 저장소에 들어갔지만 화면엔 아직 안 알려진 틈(업로드·나머지 받기 중)에 이어 써도 받은 글을 덮지 않는다
+  await B.p.click('#editor'); await endOfEditor(B.p); await B.p.keyboard.type(' 폰4'); await save(B.p); await sync(B.p);
+  await A.p.evaluate(() => { const o = DB.put; window.__put = o; window.__got = new Promise(r => { DB.put = async x => { await o(x); if ((x.html || '').includes('폰4') && !x._dirty) { DB.put = o; r(); await new Promise(z => setTimeout(z, 1500)); } }; }); });
+  const slow = sync(A.p);
+  await A.p.evaluate(() => window.__got);
+  await endOfEditor(A.p); await A.p.keyboard.type(' 맥4'); await save(A.p);
+  await slow; await sync(A.p); await sync(B.p);
+  dn = driveNotes();
+  check('받는 도중 이어 쓰기: 폰4·맥4 둘 다 한 번씩', dn.length === 1 && cnt(dn[0].data.html, '폰4') === 1 && cnt(dn[0].data.html, '맥4') === 1, dn.map(d => d.data.html).join(' | '));
+
+  // 4-4-1. 같은 틈에 고정(메모 속성만 저장)해도 받은 글이 옛 글로 돌아가지 않는다
+  await A.p.click('#q');
+  await endOfEditor(B.p); await B.p.keyboard.type(' 폰6'); await save(B.p); await sync(B.p);
+  await A.p.evaluate(() => { const o = DB.put; window.__got = new Promise(r => { DB.put = async x => { await o(x); if ((x.html || '').includes('폰6') && !x._dirty) { DB.put = o; r(); await new Promise(z => setTimeout(z, 1500)); } }; }); });
+  const slow2 = sync(A.p);
+  await A.p.evaluate(() => window.__got);
+  await A.p.click('#btnPin'); await slow2; await sync(A.p); await sync(B.p);
+  dn = driveNotes();
+  check('받는 도중 고정: 폰6 남고 고정도 됨', dn.length === 1 && cnt(dn[0].data.html, '폰6') === 1 && dn[0].data.pinned === true, dn.map(d => d.data.pinned + d.data.html).join(' | '));
+  await A.p.click('#btnPin'); await sync(A.p); await sync(B.p);
+
+  // 4-5. 옛 판에서 막 업데이트한 기기(갈라진 원본 기록 없음)도 첫 병합에서 문단이 두 번 들어가지 않는다
+  for (const d of [A, B]) { await d.p.evaluate(async () => { for (const r of await DB.all()) if (r.kind === 'note') { delete r._baseHtml; delete r._hist; await DB.put(r); } }); await d.p.reload(); await d.p.waitForSelector('.card'); await sync(d.p); }
+  await setNet(A.ctx, true); await setNet(B.ctx, true);
+  await A.p.click('.card'); await endOfEditor(A.p); await A.p.keyboard.type(' 맥5'); await save(A.p);
+  await B.p.click('.card'); await endOfEditor(B.p); await B.p.keyboard.type(' 폰5'); await save(B.p);
+  await setNet(A.ctx, false); await setNet(B.ctx, false);
+  await sync(A.p); await sync(B.p); await sync(A.p);
+  dn = driveNotes();
+  check('업데이트 직후 첫 병합: 맥5·폰5 다 있고 원래 글은 한 번만', dn.length === 1 && ['맥5', '폰5', '우유 사기', '맥타자'].every(w => cnt(dn[0].data.html, w) === 1), dn.map(d => d.data.html).join(' | '));
+  await A.p.click('#q');
   // v1.4.4: 폰 웹뷰가 오래 뒤에 있다 오면 navigator.onLine 이 false 로 굳는다 — 네트워크가 멀쩡하면 그래도 동기화돼야 한다
   await A.p.evaluate(() => Object.defineProperty(Navigator.prototype, 'onLine', { get: () => false, configurable: true }));
   st = await sync(A.p);
@@ -233,10 +295,13 @@ try {
   await B.p.goBack();
 
   // 11. 삭제 → 폰 휴지통
-  await A.p.click('.card:has-text("충돌")');
+  await A.p.click('#btnNew');
+  await A.p.keyboard.type('지울 메모'); await save(A.p);
   await A.p.click('#btnMore');
   await A.p.click('#menu >> text=삭제');
+  await A.p.waitForFunction(async () => (await DB.all()).some(r => r.trashedAt)); // 삭제가 저장된 뒤에 동기화
   await sync(A.p); await sync(B.p);
+  await B.p.waitForFunction(() => [...App._test.recs().values()].some(r => r.trashedAt), null, { timeout: 3000 }).catch(() => {}); // 화면 쪽 목록은 동기화 완료 직후 몇 ms 뒤에 바뀐다
   check('삭제 동기화 (폰에서 최근 삭제됨에 표시)', await B.p.evaluate(() => [...App._test.recs().values()].filter(r => r.trashedAt).length) === 1);
 
   const names = [...drive.files.values()].map(f => f.name);

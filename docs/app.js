@@ -1,6 +1,6 @@
 // 싱크 메모 — 애플 메모 + 삼성 노트의 좋은 점을 합친 오프라인 우선 메모 앱
 const App = (() => {
-  const VERSION = '1.4.15';
+  const VERSION = '1.4.17';
   const $ = s => document.querySelector(s);
   const app = $('#app'), editor = $('#editor'), menuEl = $('#menu'), modalEl = $('#modal'), sheet = $('#sheet');
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -27,7 +27,7 @@ const App = (() => {
 
   let recs = new Map();
   let view = { type: 'all' };
-  let curId = null, loadedVer = 0, pendingSave = false, saveTimer = null, deferReload = false, lastTyped = 0;
+  let curId = null, loadedVer = 0, loadedHtml = null, pendingSave = false, saveTimer = null, deferReload = false, lastTyped = 0;
   let q = '';
   let prefs = { layout: 'list', sort: 'updated', checkedToBottom: true, theme: 'auto', sideHidden: true, fontSize: 'm' };
   const FS = { s: '14px', m: '15px', l: '17px' }, FSN = { s: '작게', m: '보통', l: '크게' };
@@ -42,11 +42,14 @@ const App = (() => {
   const cur = () => (curId ? recs.get('note-' + curId) : null);
 
   // 동기화가 저장소에 써 둔 로컬 전용 필드(_fileId·_base)를 메모리 사본에 합친다 — 안 하면 드라이브에 중복 파일이 생긴다
-  async function fresh(rec) {
+  // metaOnly(고정·색·이동·삭제) 저장이면, 동기화가 방금 받아 둔 더 새로운 본문을 옛 본문으로 덮지 않게 그 본문을 쓴다
+  async function fresh(rec, metaOnly) {
     const d = await DB.get(rec.key);
-    if (d) { rec._fileId = d._fileId || rec._fileId; rec._base = Math.max(d._base || 0, rec._base || 0); }
+    if (d) { rec._fileId = d._fileId || rec._fileId; if ((d._base || 0) >= (rec._base || 0)) { rec._baseHtml = d._baseHtml ?? (d._dirty ? undefined : d.html); rec._hist = d._hist; } rec._base = Math.max(d._base || 0, rec._base || 0);
+      if (metaOnly && newer(d, rec)) { rec.html = d.html; rec.editedAt = d.editedAt; derive(rec); } }
     return rec;
   }
+  const newer = (d, rec) => !!d && d.kind === 'note' && !d.purged && !d.locked && !rec.locked && d.updatedAt > (rec.updatedAt || 0);
   async function refreshMeta() {
     for (const d of await DB.all()) {
       const m = recs.get(d.key);
@@ -56,7 +59,7 @@ const App = (() => {
   // edited: 화면에 보이는 '수정한 날'(editedAt). 기본은 지금, false 면 그대로(고정·색·이동 등), 숫자면 그 시각(가져오기).
   // updatedAt 은 동기화 버전 번호라 항상 앞으로만 간다 — 둘을 섞으면 가져온 메모 날짜가 사라진다.
   async function persist(rec, edited) {
-    await fresh(rec);
+    await fresh(rec, edited === false);
     if (rec.kind === 'note' && edited !== false) rec.editedAt = typeof edited === 'number' ? edited : Date.now();
     rec.updatedAt = Math.max(Date.now(), (rec.updatedAt || 0) + 1, (rec._base || 0) + 1);
     rec._dirty = true;
@@ -366,6 +369,7 @@ const App = (() => {
     linkifyIn(editor); // 예전 메모의 주소 글자도 링크로 (저장은 다음 편집 때)
     if (SINGLE && Native.platform === 'mac') Native.call('setTitle', { title: n.title || '메모' }).catch(() => {});
     loadedVer = n.updatedAt;
+    loadedHtml = n.locked ? null : editor.innerHTML;
     deferReload = false;
   }
   function focusStart() {
@@ -386,16 +390,32 @@ const App = (() => {
     pendingSave = false;
     const n = cur();
     if (!n || n.trashedAt) return;
-    const html = editor.innerHTML, text = editor.innerText;
+    let html = editor.innerHTML, text = editor.innerText;
+    const ed = html; let redraw = false;
+    if (!n.locked) {
+      const was = loadedHtml, ver = loadedVer;
+      loadedHtml = ed; // 아래 기다리는 사이 또 치면 다음 저장은 여기서부터 달라진 것만 합친다
+      const d = await DB.get(n.key); // 동기화가 저장소에 넣고 아직 화면에 안 알린 수정도 본다 — 안 보면 그 글을 조용히 덮는다(2026-12-13)
+      const got = newer(d, n) ? d : n;
+      // 편집하는 사이 다른 기기 수정이 들어왔으면 덮어쓰지 않고 합친다 (오너 2026-11-15)
+      if (got.updatedAt !== ver && was != null && (got.html || '') !== was) { const m = sanitize(Merge.html(was, ed, got.html || '')); redraw = m !== ed; html = m; }
+      if (got === d) for (const k in d) if (!/^_|^(html|text|title)$/.test(k)) n[k] = d[k];
+      if (redraw && curId === n.id && editor.innerHTML === ed) {
+        const p = editorCaret(); editor.innerHTML = html; if (p != null) setEditorCaret(p);
+        loadedHtml = html = editor.innerHTML; text = editor.innerText; redraw = false;
+      }
+    }
     if (n.locked) {
       if (!lockPw || !unlocked.has(n.id)) return;
       unlocked.set(n.id, html);
       n.enc = await encrypt(html, lockPw, n.enc?.s);
       touchLock();
     } else n.html = html;
-    derive(n, text);
+    if (redraw) derive(n); else derive(n, text);
     await persist(n);
-    loadedVer = n.updatedAt;
+    if (curId !== n.id) { renderList(); renderSide(); return; } // 저장하는 사이 다른 메모를 열었다
+    if (!redraw) loadedVer = n.updatedAt; // redraw = 합친 글이 아직 화면에 없음 → 다음 저장이 다시 합친다
+    else { deferReload = true; applyDeferred(); }
     $('#editMeta').textContent = fmtLong(editedOf(n));
     renderList(); renderSide();
   }
@@ -1229,7 +1249,7 @@ const App = (() => {
         if (!f) { f = { kind: 'folder', id: uid(), name: n.folderName, color: 'yellow', order: folders().length, createdAt: Date.now() }; f.key = 'folder-' + f.id; await persist(f); byName.set(f.name, f); }
         folderId = f.id;
       }
-      const rec = { ...n, key: 'note-' + id, kind: 'note', id, folderId, html: n.locked ? '' : sanitize(n.html || ''), createdAt: n.createdAt || Date.now(), updatedAt: n.updatedAt || Date.now(), _fileId: ex?._fileId, _base: ex?._base };
+      const rec = { ...n, key: 'note-' + id, kind: 'note', id, folderId, html: n.locked ? '' : sanitize(n.html || ''), createdAt: n.createdAt || Date.now(), updatedAt: n.updatedAt || Date.now(), _fileId: ex?._fileId, _base: ex?._base, _baseHtml: ex?._baseHtml, _hist: ex?._hist };
       delete rec.folderName;
       derive(rec);
       if (n.locked) rec.title = n.title;
@@ -1917,6 +1937,6 @@ const App = (() => {
     if (Native.platform === 'mac') { pullInbox(); setInterval(pullInbox, 15000); addEventListener('focus', pullInbox); }
   }
 
-  return { init, uid, onRemoteChange, launch, progress, flush: () => saveNow(), setSysDark, toggleSide, fmt, claudeCur, dropFiles, newNote: () => newNote(), openSettings: () => settings(), focusSearch: () => $('#q').focus(), _test: { recs: () => recs, htmlToMd, plainText: h => { const d = document.createElement('div'); d.innerHTML = h; return plainText(d); }, sanitize, chipFiles, fileChip, importData, saveNow, lockAll } };
+  return { init, uid, derive, onRemoteChange, launch, progress, flush: () => saveNow(), setSysDark, toggleSide, fmt, claudeCur, dropFiles, newNote: () => newNote(), openSettings: () => settings(), focusSearch: () => $('#q').focus(), _test: { recs: () => recs, htmlToMd, plainText: h => { const d = document.createElement('div'); d.innerHTML = h; return plainText(d); }, sanitize, chipFiles, fileChip, importData, saveNow, lockAll } };
 })();
 App.init();

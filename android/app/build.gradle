@@ -6,8 +6,8 @@ android {
         applicationId "net.live1379.syncmemo"
         minSdk 29
         targetSdk 34
-        versionCode 25
-        versionName "1.4.12"
+        versionCode 27
+        versionName "1.4.17"
     }
     buildTypes {
         release {
