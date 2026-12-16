@@ -1,6 +1,6 @@
 // 싱크 메모 — 애플 메모 + 삼성 노트의 좋은 점을 합친 오프라인 우선 메모 앱
 const App = (() => {
-  const VERSION = '1.4.17';
+  const VERSION = '1.4.18';
   const $ = s => document.querySelector(s);
   const app = $('#app'), editor = $('#editor'), menuEl = $('#menu'), modalEl = $('#modal'), sheet = $('#sheet');
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -27,7 +27,7 @@ const App = (() => {
 
   let recs = new Map();
   let view = { type: 'all' };
-  let curId = null, loadedVer = 0, loadedHtml = null, pendingSave = false, saveTimer = null, deferReload = false, lastTyped = 0;
+  let curId = null, loadedVer = 0, loadedHtml = null, pendingSave = false, saveTimer = null, deferReload = false, lastTyped = 0, composing = false;
   let q = '';
   let prefs = { layout: 'list', sort: 'updated', checkedToBottom: true, theme: 'auto', sideHidden: true, fontSize: 'm' };
   const FS = { s: '14px', m: '15px', l: '17px' }, FSN = { s: '작게', m: '보통', l: '크게' };
@@ -141,7 +141,7 @@ const App = (() => {
       for (const a of [...el.attributes]) {
         const n = a.name;
         const ok = n === 'class' || n === 'alt' || n === 'colspan' || n === 'rowspan'
-          || (n === 'data-checked' && t === 'LI') || (n === 'start' && t === 'OL') || ((n === 'data-note' || n === 'data-file') && t === 'A') || (n === 'href' && t === 'A')
+          || (n === 'data-checked' && t === 'LI') || ((n === 'start' || n === 'data-cont') && t === 'OL') || ((n === 'data-note' || n === 'data-file') && t === 'A') || (n === 'href' && t === 'A')
           || (/^data-(strokes|w|h)$/.test(n) && t === 'IMG') || (n === 'src' && (t === 'IMG' || t === 'AUDIO'))
           || (n === 'controls' && t === 'AUDIO') || (n === 'contenteditable' && t === 'DIV');
         if (!ok) el.removeAttribute(n);
@@ -374,9 +374,18 @@ const App = (() => {
   }
   function focusStart() {
     editor.focus();
-    const first = editor.firstElementChild || editor;
-    const r = document.createRange();
-    r.selectNodeContents(first); r.collapse(false);
+    caretToEnd(editor.firstElementChild || editor);
+  }
+  // 커서를 el 의 글 끝에. 빈 줄(<p><br></p>)이면 <br> '뒤'가 아니라 '앞'에 둔다 — 뒤에 두면 크롬이 첫 조합 글자를
+  // 두 번 넣고(삼성 음성입력 '내내일'), 키보드가 아는 글과 화면 글이 한 칸 어긋나 그 줄 내내 글자가 거꾸로·겹쳐 들어간다(2026-12-16)
+  function caretToEnd(el) {
+    let n = el;
+    while (n.lastChild && n.lastChild.nodeType === 1 && !/^(BR|IMG|HR|INPUT)$/.test(n.lastChild.nodeName) && !n.lastChild.matches('.att')) n = n.lastChild;
+    const r = document.createRange(), last = n.lastChild;
+    if (last && last.nodeName === 'BR') r.setStartBefore(last);
+    else if (last && last.nodeType === 3) r.setStart(last, last.length);
+    else { r.selectNodeContents(n); r.collapse(false); }
+    r.collapse(true);
     const s = getSelection(); s.removeAllRanges(); s.addRange(r);
   }
   function scheduleSave() {
@@ -400,7 +409,7 @@ const App = (() => {
       // 편집하는 사이 다른 기기 수정이 들어왔으면 덮어쓰지 않고 합친다 (오너 2026-11-15)
       if (got.updatedAt !== ver && was != null && (got.html || '') !== was) { const m = sanitize(Merge.html(was, ed, got.html || '')); redraw = m !== ed; html = m; }
       if (got === d) for (const k in d) if (!/^_|^(html|text|title)$/.test(k)) n[k] = d[k];
-      if (redraw && curId === n.id && editor.innerHTML === ed) {
+      if (redraw && curId === n.id && editor.innerHTML === ed && !composing) { // 조합 중엔 다시 그리지 않는다 → 아래 applyDeferred 가 조합 끝난 뒤 그린다
         const p = editorCaret(); editor.innerHTML = html; if (p != null) setEditorCaret(p);
         loadedHtml = html = editor.innerHTML; text = editor.innerText; redraw = false;
       }
@@ -460,9 +469,7 @@ const App = (() => {
     if (document.activeElement === editor && s.rangeCount && editor.contains(s.anchorNode)) return;
     if (document.activeElement !== editor) editor.focus({ preventScroll: true });
     if (lastRange && editor.contains(lastRange.startContainer)) { s.removeAllRanges(); s.addRange(lastRange); }
-    else if (!s.rangeCount || !editor.contains(s.anchorNode)) {
-      const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false); s.removeAllRanges(); s.addRange(r);
-    }
+    else if (!s.rangeCount || !editor.contains(s.anchorNode)) caretToEnd(editor);
   }
   function exec(cmd, val) { restoreSel(); document.execCommand(cmd, false, val); afterEdit(); }
   function autoNumber() {
@@ -487,6 +494,28 @@ const App = (() => {
     if (li) { const r = document.createRange(); r.setStart(li, 0); r.collapse(true); sel.removeAllRanges(); sel.addRange(r); }
     autoNumber.just = true; // 바로 되돌리면 줄 전체 선택이 남는다 → 글 끝으로
     return true;
+  }
+  // 번호 이어 매기기: data-cont 붙은 번호 목록은 바로 위 번호 목록 끝 번호 다음부터 (오너 2026-12-16)
+  // 목록 가운데 빈 줄에서 엔터 → 크롬이 목록을 둘로 쪼개며 아래쪽을 다시 1부터 매겼다(1. 이 두세 개). 쪼갤 때 아래쪽에 붙인다.
+  function renumber() {
+    for (const ol of editor.querySelectorAll(':scope > ol[data-cont]')) {
+      let prev = ol.previousElementSibling;
+      while (prev && prev.tagName !== 'OL') prev = prev.previousElementSibling;
+      const n = prev ? (prev.start || 1) + prev.querySelectorAll(':scope > li').length : 1;
+      if (n > 1) { if (ol.getAttribute('start') !== String(n)) ol.setAttribute('start', n); } else ol.removeAttribute('start');
+    }
+  }
+  let splitFrom = null; // 엔터로 쪼개지는 번호 목록(위쪽)
+  function listOp(op) {
+    restoreSel();
+    const ol = caretEl('ol'); if (!ol) return;
+    if (op === 'cont') {
+      let prev = ol.previousElementSibling;
+      while (prev && prev.tagName !== 'OL') prev = prev.previousElementSibling;
+      if (!prev || ol.parentElement !== editor) { toast('위에 이어 갈 번호 목록이 없어요'); return; }
+      ol.dataset.cont = '1';
+    } else { delete ol.dataset.cont; ol.removeAttribute('start'); }
+    renumber(); afterEdit();
   }
   // ───────── 링크 자동 인식 ─────────
   const URL_RE = /https?:\/\/[^\s<>"']*[^\s<>"'.,;:!?)\]}>]/g;
@@ -830,7 +859,7 @@ const App = (() => {
     quote: '<svg viewBox="0 0 24 24"><path d="M5 6v12M9 8h11M9 12h11M9 16h7"/></svg>',
   };
   function formatMenu(anchor) {
-    const inTable = !!caretEl('td,th');
+    const inTable = !!caretEl('td,th'), inOl = caretEl('ol')?.parentElement === editor;
     openMenu(anchor, [
       row([
         { html: '<b style="font-size:15px">제목</b>', title: '제목 ⌘⇧T', act: () => fmt('h1') },
@@ -859,6 +888,12 @@ const App = (() => {
       chips(HL, k => color('hiliteColor', HL[k]), null, () => unwrapIn('mark')),
       { cap: '글자색' },
       chips(TC, k => color('foreColor', TC[k]), null, () => unwrapIn('span[class^="tc-"]')),
+      inOl && 'hr',
+      inOl && { cap: '번호' },
+      inOl && row([
+        { html: '위 번호에 이어서', title: '바로 위 번호 목록 다음 번호부터', act: () => listOp('cont') },
+        { html: '1부터 다시', act: () => listOp('restart') },
+      ]),
       inTable && 'hr',
       inTable && { cap: '표' },
       inTable && row([
@@ -1190,7 +1225,7 @@ const App = (() => {
       if (t === 'PRE') return '```\n' + c.textContent + '\n```\n';
       if (t === 'BLOCKQUOTE') return inl(c).split('\n').map(l => '> ' + l).join('\n') + '\n';
       if (t === 'UL' || t === 'OL') return [...c.children].map((li, i) => {
-        const pre = '  '.repeat(depth) + (c.classList.contains('checklist') ? `- [${li.dataset.checked === 'true' ? 'x' : ' '}] ` : t === 'OL' ? `${i + 1}. ` : '- ');
+        const pre = '  '.repeat(depth) + (c.classList.contains('checklist') ? `- [${li.dataset.checked === 'true' ? 'x' : ' '}] ` : t === 'OL' ? `${(c.start || 1) + i}. ` : '- ');
         const sub = [...li.children].filter(x => x.tagName === 'UL' || x.tagName === 'OL');
         sub.forEach(x => x.remove());
         return pre + inl(li).trim() + '\n' + sub.map(x => blk({ childNodes: [x] }, depth + 1)).join('');
@@ -1579,12 +1614,30 @@ const App = (() => {
 
     // "1. 글" 끝에서 엔터 → 번호 목록으로 바꾸고 다음 줄 "2." (한 번의 편집이라 되돌리기 한 번이면 원래 글자로)
     editor.addEventListener('beforeinput', e => { if (e.inputType === 'insertParagraph' && e.cancelable && autoNumber()) { e.preventDefault(); afterEdit(); } });
+    // 번호 목록 가운데 빈 줄에서 엔터 = 목록을 끊고 글 한 줄 → 아래쪽 번호는 이어서 (1. 이 또 생기지 않게)
+    editor.addEventListener('beforeinput', e => {
+      splitFrom = null;
+      if (e.inputType !== 'insertParagraph') return;
+      const li = caretEl('li'), ol = li?.parentElement;
+      if (ol?.tagName === 'OL' && ol.parentElement === editor && li.nextElementSibling && !li.textContent.trim() && !li.querySelector('img,ul,ol')) splitFrom = ol;
+    });
+    editor.addEventListener('input', e => {
+      if (splitFrom && e.inputType === 'insertParagraph') { // 크롬은 위·아래 중 어느 쪽을 원래 목록으로 남길지 그때그때 다르다 → 커서 줄 바로 다음 목록
+        const blk = caretEl('p,div:not(.att),h1,h2,h3'), low = blk?.parentElement === editor ? blk.nextElementSibling : null;
+        if (low?.tagName === 'OL' && blk.previousElementSibling?.tagName === 'OL') low.dataset.cont = '1';
+      }
+      splitFrom = null;
+      if (!e.isComposing) renumber();
+    });
     editor.addEventListener('input', e => {
       if (autoNumber.just && e.inputType === 'historyUndo') { const s = getSelection(); if (s.rangeCount && !s.isCollapsed) s.collapseToEnd(); }
       if (e.inputType !== 'insertHTML') autoNumber.just = false;
     });
     editor.addEventListener('input', e => { normalizeChecklists(e.inputType === 'insertParagraph'); autoLink(e); scheduleSave(); touchLock(); });
-    editor.addEventListener('blur', () => { saveNow(); if (deferReload) setTimeout(() => { if (document.activeElement !== editor) renderEditor(); }, 0); });
+    // 조합(삼성 음성입력은 말하는 동안 내내) 중인지 — 조합 중 편집칸을 다시 그리거나 커서를 옮기면 키보드가 아는 글과 어긋난다
+    editor.addEventListener('compositionstart', () => { composing = true; });
+    editor.addEventListener('compositionend', () => { composing = false; lastTyped = Date.now(); if (deferReload) setTimeout(applyDeferred, 4100); });
+    editor.addEventListener('blur', () => { composing = false; saveNow(); if (deferReload) setTimeout(() => { if (document.activeElement !== editor) renderEditor(); }, 0); });
     const checkHit = e => { const li = e.target.closest('ul.checklist > li'); return li && e.clientX - li.getBoundingClientRect().left < 28 && editor.isContentEditable ? li : null; };
     // 체크 원을 누를 땐 편집기에 포커스가 안 가게 — 폰 키보드가 안 뜬다 (체크 자체는 click 에서)
     editor.addEventListener('pointerdown', e => { if (checkHit(e)) e.preventDefault(); });
@@ -1637,7 +1690,7 @@ const App = (() => {
           const cells = [...td.closest('table').querySelectorAll('td,th')];
           let nx = cells[cells.indexOf(td) + (e.shiftKey ? -1 : 1)];
           if (!nx && !e.shiftKey) { tableOp('row'); nx = td.closest('table').querySelectorAll('tr')[td.parentElement.rowIndex + 1]?.firstElementChild; }
-          if (nx) { const r = document.createRange(); r.selectNodeContents(nx); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r); }
+          if (nx) caretToEnd(nx);
           return;
         }
         if (caretEl('li')) { e.preventDefault(); exec(e.shiftKey ? 'outdent' : 'indent'); return; }
@@ -1788,7 +1841,7 @@ const App = (() => {
     list.addEventListener('touchcancel', end);
   }
   function applyDeferred() {
-    if (!deferReload || pendingSave || Date.now() - lastTyped < 4000) return;
+    if (!deferReload || pendingSave || composing || Date.now() - lastTyped < 4000) return; // 음성입력은 말 쉬는 동안에도 조합 중 — 그때 다시 그리면 글자가 거꾸로·겹쳐 들어간다
     const n = cur();
     if (!n || n.updatedAt === loadedVer) { deferReload = false; return; } // 그새 화면 판이 이미 최신(내 저장·다른 메모로 이동)
     if (document.activeElement !== editor) { renderEditor(); return; }

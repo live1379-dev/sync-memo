@@ -103,6 +103,40 @@ check('내어쓴 줄에 그대로 입력', /<\/blockquote><p>밖 줄<\/p>/.test(
 await p.keyboard.press('End'); await p.keyboard.press('Enter'); await p.keyboard.type('1. 하나'); await p.keyboard.press('Enter'); await p.keyboard.type('둘'); await p.keyboard.press('Tab');
 h = await html();
 check('목록 안 탭은 하위 목록', /<li>하나<ol><li>둘<\/li><\/ol><\/li>|<ol><li>하나<\/li><ol><li>둘/.test(h), h);
+// 번호 이어 매기기 (오너 2026-12-16): 1. 가운데에 글 한 줄 넣으려고 엔터 두 번 → 아래 번호가 1. 로 돌아가던 문제
+await p.tap('#btnNewE'); await p.waitForTimeout(300);
+await p.keyboard.type('할 일'); await p.keyboard.press('Enter');
+await p.keyboard.type('1. 가'); await p.keyboard.press('Enter'); await p.keyboard.type('나'); await p.keyboard.press('Enter'); await p.keyboard.type('다');
+const nums = () => p.$$eval('#editor > ol', ls => ls.map(l => [...l.children].map((li, i) => `${l.start + i}.${li.textContent}`).join(' ')).join(' | '));
+await p.evaluate(() => { const li = document.querySelector('#editor ol > li'); const r = document.createRange(); r.setStart(li.firstChild, 1); getSelection().removeAllRanges(); getSelection().addRange(r); });
+await p.keyboard.press('Enter');
+check('가운데 엔터 → 새 번호 2, 아래는 3·4', (await nums()) === '1.가 2. 3.나 4.다', await nums());
+await p.keyboard.press('Enter');
+check('빈 번호에서 엔터 → 목록 끊기, 아래 번호는 2부터 이어서', (await nums()) === '1.가 | 2.나 3.다', await nums());
+await p.keyboard.type('가 설명');
+check('끊은 자리에 글 한 줄', /<\/ol><p>가 설명<\/p><ol[^>]*data-cont/.test(await html()), await html());
+await p.evaluate(() => App._test.saveNow());
+const sv = await p.evaluate(() => [...App._test.recs().values()].find(r => (r.html || '').includes('가 설명'))?.html || '');
+check('저장해도 이어 매기기 유지', /<ol (start="2" data-cont="1"|data-cont="1" start="2")>/.test(sv), sv);
+// 위 목록에 항목을 더 넣어도 아래 번호가 따라간다
+await p.evaluate(() => { const li = document.querySelector('#editor ol > li'); const r = document.createRange(); r.setStart(li.firstChild, 1); getSelection().removeAllRanges(); getSelection().addRange(r); });
+await p.keyboard.press('Enter'); await p.keyboard.type('가2');
+check('위 목록이 늘면 아래 번호도 밀림', (await nums()) === '1.가 2.가2 | 3.나 4.다', await nums());
+// 되돌리기 두 번(글 → 끊기) 하면 원래 한 목록
+for (let i = 0; i < 12 && (await nums()).includes('|'); i++) await p.keyboard.press('Meta+z');
+check('되돌리면 다시 한 목록 1~', /^1\.가 /.test(await nums()) && !(await nums()).includes('|'), await nums());
+// 이미 1. 로 돌아간 옛 메모: 서식 메뉴 '위 번호에 이어서' / '1부터 다시'
+await p.tap('#btnNewE'); await p.waitForTimeout(300);
+await p.evaluate(() => { const e = document.getElementById('editor'); e.innerHTML = '<p>옛 메모</p><ol><li>하나</li></ol><p>설명</p><ol><li>둘</li><li>셋</li></ol>'; const li = e.querySelectorAll('ol')[1].firstElementChild; const r = document.createRange(); r.setStart(li.firstChild, 1); getSelection().removeAllRanges(); getSelection().addRange(r); e.dispatchEvent(new InputEvent('input', { inputType: 'insertText' })); });
+check('옛 메모: 1. 이 두 개', (await nums()) === '1.하나 | 1.둘 2.셋', await nums());
+const fmtBtn = '#toolbar [data-cmd="format"]';
+await p.tap(fmtBtn); await p.waitForTimeout(150);
+check('서식 메뉴에 번호 칸', await p.isVisible('text=위 번호에 이어서'));
+await p.tap('text=위 번호에 이어서'); await p.waitForTimeout(150);
+check('위 번호에 이어서 → 2·3', (await nums()) === '1.하나 | 2.둘 3.셋', await nums());
+await p.tap(fmtBtn); await p.waitForTimeout(150); await p.tap('text=1부터 다시'); await p.waitForTimeout(150);
+check('1부터 다시 → 1·2', (await nums()) === '1.하나 | 1.둘 2.셋', await nums());
+
 // 복사: 줄바꿈 한 줄씩, 화면 색 style 없이 (다크 모드)
 await p.emulateMedia({ colorScheme: 'dark' });
 await p.tap('#btnNewE'); await p.waitForTimeout(300);
