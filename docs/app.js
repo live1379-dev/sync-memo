@@ -1,6 +1,6 @@
 // 싱크 메모 — 애플 메모 + 삼성 노트의 좋은 점을 합친 오프라인 우선 메모 앱
 const App = (() => {
-  const VERSION = '1.4.18';
+  const VERSION = '1.4.19';
   const $ = s => document.querySelector(s);
   const app = $('#app'), editor = $('#editor'), menuEl = $('#menu'), modalEl = $('#modal'), sheet = $('#sheet');
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -573,11 +573,23 @@ const App = (() => {
     restoreSel();
     const lines = text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').split('\n');
     while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+    // "1. 찬양하세\n2. …" 붙여넣기: 글자 숫자가 남아 목록 번호와 두 번 찍혔다(오너 2026-12-17) → 숫자를 떼고 번호 목록 칸으로
+    const NUM = /^\s*(\d{1,3})[.)][ \u00a0\t]+/;
+    const multi = lines.filter(l => NUM.test(l)).length >= 2;
+    let made = false; // 붙여넣기가 만든 목록
     lines.forEach((line, i) => {
       if (i) {
         document.execCommand('insertParagraph');
         if (caretEl('h1,h2,h3,pre')) document.execCommand('formatBlock', false, '<p>');
       }
+      const m = line.match(NUM), inLi = !!caretEl('li');
+      if (m && (multi || inLi)) {
+        line = line.slice(m[0].length);
+        if (!inLi && !caretEl('pre')) {
+          document.execCommand('insertOrderedList'); made = true;
+          const ol = caretEl('ol'); if (ol && !ol.previousElementSibling?.matches?.('ol') && +m[1] > 1) ol.setAttribute('start', m[1]);
+        }
+      } else if (made && inLi && line.trim()) { document.execCommand('insertOrderedList'); if (!caretEl('p')) document.execCommand('formatBlock', false, '<p>'); made = false; } // 번호 없는 줄 → 목록 밖으로
       const t = line.trim();
       if (/^https?:\/\/\S+$/.test(t)) document.execCommand('insertHTML', false, `<a href="${esc(t)}">${esc(t)}</a>`);
       else if (line) document.execCommand('insertText', false, line);
